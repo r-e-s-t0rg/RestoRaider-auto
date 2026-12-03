@@ -1,0 +1,17 @@
+name: build
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -A x64
+      - run: cmake --build build --config Release
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - run: |
+          mkdir dist
+          copy build\Release\RestoRaider.exe dist\
+          copy README.md dist\
+          copy docs\*.md dist\
+      - uses: actions/upload-artifact@v4
+        with: { name: RestoRaider-win-x64, path: dist }
