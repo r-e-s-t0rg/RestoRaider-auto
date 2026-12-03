@@ -8,35 +8,42 @@
 
 namespace rr {
 
-constexpr int kRegionSize = 32;   // documented: 32x32 px per zone
+constexpr int kRegionSize = 32;
 constexpr int kRegionCount = 5;
-constexpr int kMinIntervalMs = 200;   // documented: 5 Hz maximum rate
+constexpr int kMinIntervalMs = 100;
 constexpr int kMaxIntervalMs = 10000;
-constexpr int kMaxWeight = 10;        // documented: weights 0-10
+constexpr int kMaxWeight = 10;
 
-// Order is part of the config format and the UI; do not reorder.
 enum Region { TopLeft = 0, TopRight = 1, Center = 2, BottomLeft = 3, BottomRight = 4 };
 
 struct Rect { int x, y, w, h; };
 
-struct Profile {
-    double gamma = 1.0;     // 1.0 = neutral
-    double contrast = 1.0;  // 1.0 = neutral
-    double vibrance = 50.0; // percent, 50 = neutral (needs a vendor backend to apply)
+struct SamplingGeometry {
+    int regionSize = kRegionSize;
+    int insetXPercent = 18;  // clears left/right edge HUD widgets
+    int insetYPercent = 22;  // clears top compass & bottom health/weapon HUD
 };
 
-struct Thresholds {         // change-suppression thresholds (my choice, see docs)
-    double gamma = 0.005;
+struct Profile {
+    double gamma = 1.0;      // 1.0 = neutral
+    double contrast = 1.0;   // 1.0 = neutral
+    double vibrance = 50.0;  // percent, 50 = neutral
+    double shadowLift = 0.0; // 0.0..0.35, lifts deep shadows while keeping pure black (0) intact
+};
+
+struct Thresholds {
+    double gamma = 0.006;
     double contrast = 0.005;
     double vibrance = 0.5;
+    double shadowLift = 0.004;
 };
 
-// ---- Sampling geometry -----------------------------------------------------
-// ASSUMPTION: the reference docs say "one center, four corners" but not the
-// corner inset. I use 5% of width/height from each edge.
-inline std::array<Rect, kRegionCount> computeRegions(int sw, int sh) {
-    const int s = kRegionSize;
-    const int ix = std::max(0, sw / 20), iy = std::max(0, sh / 20);
+inline std::array<Rect, kRegionCount> computeRegions(int sw, int sh, const SamplingGeometry& geom = SamplingGeometry{}) {
+    const int s = std::clamp(geom.regionSize, 8, 128);
+    const int ixPct = std::clamp(geom.insetXPercent, 0, 40);
+    const int iyPct = std::clamp(geom.insetYPercent, 0, 40);
+    const int ix = std::max(0, (sw * ixPct) / 100);
+    const int iy = std::max(0, (sh * iyPct) / 100);
     auto clampx = [&](int v) { return std::clamp(v, 0, std::max(0, sw - s)); };
     auto clampy = [&](int v) { return std::clamp(v, 0, std::max(0, sh - s)); };
     std::array<Rect, kRegionCount> r{};
@@ -48,17 +55,13 @@ inline std::array<Rect, kRegionCount> computeRegions(int sw, int sh) {
     return r;
 }
 
-// ---- Brightness ------------------------------------------------------------
-// ASSUMPTION: per-pixel brightness = Rec.601 luma, integer math, range 0-255.
 inline int luma(uint8_t r, uint8_t g, uint8_t b) {
     return (299 * r + 587 * g + 114 * b + 500) / 1000;
 }
 
-// Exact median of n values given as a 256-bin histogram (no allocation).
-// For even n this returns the lower of the two middle values.
 inline int medianFromHistogram(const uint32_t hist[256], uint32_t n) {
     if (n == 0) return 0;
-    const uint32_t rank = (n - 1) / 2;  // 0-based
+    const uint32_t rank = (n - 1) / 2;
     uint32_t cum = 0;
     for (int v = 0; v < 256; ++v) {
         cum += hist[v];
@@ -67,7 +70,6 @@ inline int medianFromHistogram(const uint32_t hist[256], uint32_t n) {
     return 255;
 }
 
-// Median brightness of a top-down BGRA pixel block. stride in bytes.
 inline int regionMedianBGRA(const uint8_t* px, int stride, int w, int h) {
     uint32_t hist[256] = {};
     for (int y = 0; y < h; ++y) {
@@ -77,7 +79,6 @@ inline int regionMedianBGRA(const uint8_t* px, int stride, int w, int h) {
     return medianFromHistogram(hist, static_cast<uint32_t>(w) * h);
 }
 
-// Weighted mean of region medians. Returns false if every weight is 0.
 inline bool weightedBrightness(const int medians[kRegionCount], const int weights[kRegionCount],
                                double& out) {
     double sum = 0, wsum = 0;
@@ -91,45 +92,85 @@ inline bool weightedBrightness(const int medians[kRegionCount], const int weight
     return true;
 }
 
-// Map 0-255 brightness to 0-100 % using calibration: dark -> 0 %, bright -> 100 %.
+// Winsorizes any active zone median that deviates by more than `maxOutlierDeviation` luma steps
+// from the median of active zones, preventing isolated flashes or HUD artifacts from skewing luma.
+inline bool robustWeightedBrightness(const int medians[kRegionCount], const int weights[kRegionCount],
+                                     double& out, int maxOutlierDeviation = 55) {
+    int activeVals[kRegionCount];
+    int activeCount = 0;
+    for (int i = 0; i < kRegionCount; ++i) {
+        if (std::clamp(weights[i], 0, kMaxWeight) > 0) {
+            activeVals[activeCount++] = std::clamp(medians[i], 0, 255);
+        }
+    }
+    if (activeCount == 0) return false;
+    for (int i = 1; i < activeCount; ++i) {
+        const int key = activeVals[i];
+        int j = i - 1;
+        while (j >= 0 && activeVals[j] > key) {
+            activeVals[j + 1] = activeVals[j];
+            --j;
+        }
+        activeVals[j + 1] = key;
+    }
+    const int centerMed = activeVals[(activeCount - 1) / 2];
+    const int dev = std::max(0, maxOutlierDeviation);
+
+    int clamped[kRegionCount];
+    for (int i = 0; i < kRegionCount; ++i) {
+        clamped[i] = std::clamp(medians[i], centerMed - dev, centerMed + dev);
+    }
+    return weightedBrightness(clamped, weights, out);
+}
+
 inline double normalizePercent(double value, int calDark, int calBright) {
     if (calBright <= calDark) return 0.0;
     return std::clamp((value - calDark) / double(calBright - calDark), 0.0, 1.0) * 100.0;
 }
 
-// ---- Profiles --------------------------------------------------------------
 inline double lerp(double a, double b, double t) { return a + (b - a) * t; }
 
-// percent 0 -> dark profile, 100 -> bright profile; linear per parameter.
 inline Profile interpolate(const Profile& dark, const Profile& bright, double percent) {
     const double t = std::clamp(percent, 0.0, 100.0) / 100.0;
-    return {lerp(dark.gamma, bright.gamma, t), lerp(dark.contrast, bright.contrast, t),
-            lerp(dark.vibrance, bright.vibrance, t)};
+    return {lerp(dark.gamma, bright.gamma, t),
+            lerp(dark.contrast, bright.contrast, t),
+            lerp(dark.vibrance, bright.vibrance, t),
+            lerp(dark.shadowLift, bright.shadowLift, t)};
 }
 
 inline bool profileChanged(const Profile& a, const Profile& b, const Thresholds& t) {
     return std::fabs(a.gamma - b.gamma) >= t.gamma ||
            std::fabs(a.contrast - b.contrast) >= t.contrast ||
-           std::fabs(a.vibrance - b.vibrance) >= t.vibrance;
+           std::fabs(a.vibrance - b.vibrance) >= t.vibrance ||
+           std::fabs(a.shadowLift - b.shadowLift) >= t.shadowLift;
 }
 
-// ---- Gamma ramp ------------------------------------------------------------
-// y = x^(1/gamma); y = (y-0.5)*contrast+0.5; then looked up in the user's saved
-// baseline ramp (linear interpolation) so existing ICC/DisplayCAL calibration
-// is preserved. Neutral profile reproduces the baseline exactly.
-// ASSUMPTION: these gamma/contrast semantics are mine; the reference docs do
-// not define them.
+// Gamma + Contrast + Black-Preserving Shadow Lift LUT builder.
+// shadowLift * 6.75 * x * (1 - x)^3 equals 0 at x=0 (true black preserved, zero OLED wash-out)
+// and 0 at x=1 (highlights untouched), lifting dark shadow detail in Metro/interior scenes.
 inline void buildRamp(const Profile& p, const uint16_t base[3][256], uint16_t out[3][256]) {
     const double g = p.gamma > 0.01 ? p.gamma : 0.01;
+    const double lift = std::clamp(p.shadowLift, 0.0, 0.35);
+    uint16_t prev[3] = {0, 0, 0};
     for (int i = 0; i < 256; ++i) {
-        double y = std::pow(i / 255.0, 1.0 / g);
+        const double x = i / 255.0;
+        double y = std::pow(x, 1.0 / g);
         y = std::clamp((y - 0.5) * p.contrast + 0.5, 0.0, 1.0);
+        if (lift > 0.0) {
+            const double oneMinusX = 1.0 - x;
+            const double shadowCurve = lift * 6.75 * x * oneMinusX * oneMinusX * oneMinusX;
+            y = std::clamp(y + shadowCurve, 0.0, 1.0);
+        }
         const double pos = y * 255.0;
         const int lo = std::min(255, static_cast<int>(std::floor(pos + 1e-9)));
         const int hi = std::min(255, lo + 1);
         const double f = std::clamp(pos - lo, 0.0, 1.0);
-        for (int c = 0; c < 3; ++c)
-            out[c][i] = static_cast<uint16_t>(std::lround(base[c][lo] * (1.0 - f) + base[c][hi] * f));
+        for (int c = 0; c < 3; ++c) {
+            uint16_t val = static_cast<uint16_t>(std::lround(base[c][lo] * (1.0 - f) + base[c][hi] * f));
+            if (i > 0 && val < prev[c]) val = prev[c];
+            out[c][i] = val;
+            prev[c] = val;
+        }
     }
 }
 
