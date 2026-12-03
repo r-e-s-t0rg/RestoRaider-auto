@@ -1,17 +1,52 @@
-name: build
-on: [push, pull_request, workflow_dispatch]
+
+name: Resto Raider Windows Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   windows:
+    name: Build Windows x64
     runs-on: windows-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - run: cmake -S . -B build -A x64
-      - run: cmake --build build --config Release
-      - run: ctest --test-dir build -C Release --output-on-failure
-      - run: |
-          mkdir dist
-          copy build\Release\RestoRaider.exe dist\
-          copy README.md dist\
-          copy docs\*.md dist\
-      - uses: actions/upload-artifact@v4
-        with: { name: RestoRaider-win-x64, path: dist }
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S RestoRaider -B build -A x64
+
+      - name: Build Release
+        run: cmake --build build --config Release --parallel
+
+      - name: Run tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package application
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          Copy-Item "build/Release/RestoRaider.exe" "dist/"
+
+          Copy-Item "RestoRaider/README.md" "dist/"
+
+          if (Test-Path "RestoRaider/docs") {
+            New-Item -ItemType Directory -Force -Path "dist/docs" | Out-Null
+            Copy-Item "RestoRaider/docs/*.md" "dist/docs/"
+          }
+
+      - name: Upload Windows x64 EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: RestoRaider-ARC-Raiders-win-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
